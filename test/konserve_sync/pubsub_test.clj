@@ -190,12 +190,19 @@
       (is (:error (<!! (proto/-apply-publish strategy {:key :allowed :key-vec [:other :x]
                                                        :value 1 :operation :assoc-in}))))
       (is (nil? (<?? S (k/get store :other))))))
-  (testing "a replay that fails in the store is reported, not acknowledged"
+  (testing "a replay that meets a value it cannot apply to (the handshake replays
+            captured publishes over a newer snapshot) is skipped, not an error: an
+            error would abort the handshake before the publish that supersedes it"
     (let [store (<?? S (new-mem-store))
           strategy (ks-pubsub/store-sync-strategy store {})]
       (<?? S (k/assoc store :root 9))
-      (is (:error (<!! (proto/-apply-publish strategy {:key :root :key-vec [:root :c]
-                                                       :value 3 :operation :assoc-in})))))))
+      (is (:ok (<!! (proto/-apply-publish strategy {:key :root :key-vec [:root :c]
+                                                    :value 3 :operation :assoc-in}))))
+      (is (= 9 (<?? S (k/get store :root))))
+      (<?? S (k/assoc store :v [1 2]))
+      (is (:ok (<!! (proto/-apply-publish strategy {:key :v :key-vec [:v 5]
+                                                    :value 3 :operation :assoc-in}))))
+      (is (= [1 2] (<?? S (k/get store :v))) "an index past the end is skipped too"))))
 
 (deftest basic-store-sync-integration-test
   (testing "Basic store sync via pubsub"
@@ -291,9 +298,12 @@
         (is (= {:a 1 :b 2 :c 3} (<?? S (k/get *client-store* :root))))
         (is (= [[:root {:a 1 :b 2 :c 3} :assoc-in]] @updates)
             "the callback gets the key's value")
+        (reset! updates [])
         (<?? S (k/update-in *server-store* [:root :a] inc))
         (<?? S (timeout 500))
         (is (= {:a 2 :b 2 :c 3} (<?? S (k/get *client-store* :root))))
+        (is (= [[:root {:a 2 :b 2 :c 3} :assoc-in]] @updates)
+            "a nested update-in travels as an :assoc-in of its leaf")
         (<?? S (k/assoc-in *server-store* [:top] {:x 1}))
         (<?? S (timeout 500))
         (is (= {:x 1} (<?? S (k/get *client-store* :top)))

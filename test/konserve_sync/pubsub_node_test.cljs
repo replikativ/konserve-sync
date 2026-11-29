@@ -29,3 +29,22 @@
              (is (= [0 1 127 128 255]
                     (vec (js/Array.from actual))))
              (done)))))
+
+(deftest assoc-in-publish-replays-and-skips-without-crashing
+  (async done
+         (go
+           (let [store (<! (new-mem-store))
+                 strategy (pubsub/store-sync-strategy store {})]
+             (<! (k/assoc store :root {:a 1}))
+             (is (= {:ok true} (<! (proto/-apply-publish
+                                    strategy {:key :root :key-vec [:root :b]
+                                              :value 2 :operation :assoc-in}))))
+             (is (= {:a 1 :b 2} (<! (k/get store :root))))
+             ;; under a scalar, assoc-in would throw inside the memory store's
+             ;; own go block and end the process; the replay is skipped
+             (<! (k/assoc store :scalar 9))
+             (is (= {:ok true} (<! (proto/-apply-publish
+                                    strategy {:key :scalar :key-vec [:scalar :c]
+                                              :value 3 :operation :assoc-in}))))
+             (is (= 9 (<! (k/get store :scalar))))
+             (done)))))

@@ -96,13 +96,18 @@
                             {:value-type (type value)})))
        out)))
 
-(defn- throw-if-failed
-  "konserve's asynchronous operations deliver a failure as a value; rethrow it,
-   so a failed write is reported as an error instead of acknowledged."
-  [result]
-  (if (instance? #?(:clj Throwable :cljs js/Error) result)
-    (throw result)
-    result))
+(defn- replayable-path?
+  "Whether `assoc-in` of `path` into `v` can apply: every step is nil, a map,
+   or a vector indexed within its bounds (one past the end appends)."
+  [v path]
+  (loop [v v
+         [p & more] path]
+    (cond
+      (nil? v) true
+      (map? v) (or (empty? more) (recur (get v p) more))
+      (vector? v) (and (int? p) (<= 0 p (count v))
+                       (or (empty? more) (recur (get v p) more)))
+      :else false)))
 
 (defn- read-binary
   "Materialize one Konserve binary object while its bget callback is valid.
@@ -337,6 +342,12 @@
     (let [ch (chan 1)]
       (go
         (try
+          ;; an :assoc-in's path must lie under the declared key, which is what
+          ;; an authorization predicate sees
+          (when (and (= operation :assoc-in)
+                     (not (and (vector? key-vec) (next key-vec) (= key (first key-vec)))))
+            (throw (ex-info "An :assoc-in publish whose :key-vec is not a path under its :key."
+                            {:type ::invalid-key-vec :key key :key-vec key-vec})))
           (if (and (:immutable? meta)
                    (not= operation :dissoc)
                    (<! (k/exists? (:store this) key)))
@@ -353,30 +364,35 @@
                 (<! (k/dissoc (:store this) key))
 
                 ;; A nested write, replayed where the sender's store wrote it:
-                ;; the value is the leaf at `key-vec`, not the key's value. The
-                ;; path must lie under the declared key, which is what an
-                ;; authorization predicate sees.
-                ;; A store may fail the write without delivering an error (an
-                ;; exception in its own go block closes the channel empty), so
-                ;; the key is read back and the leaf checked; the callback gets
-                ;; that value.
+                ;; the value is the leaf at `key-vec`, not the key's value. It
+                ;; runs as an atomic update of the key whose function applies the
+                ;; leaf only where the path can take it. The handshake replays
+                ;; captured publishes over its snapshot, so one can meet a value a
+                ;; later publish replaced (a scalar where it expects a map); it is
+                ;; skipped, and that later publish follows. Failing instead would
+                ;; abort the handshake, and in ClojureScript a store's own go block
+                ;; would throw out of reach of this one.
                 :assoc-in
-                (if (and (vector? key-vec) (next key-vec) (= key (first key-vec)))
-                  (do
-                    (throw-if-failed (<! (k/assoc-in (:store this) key-vec stored-value)))
-                    (let [v (throw-if-failed (<! (k/get (:store this) key)))]
-                      (when-not (= stored-value (get-in v (rest key-vec)))
-                        (throw (ex-info "An :assoc-in publish did not apply."
-                                        {:type ::assoc-in-not-applied :key key :key-vec key-vec})))
-                      (vreset! key-value v)))
-                  (throw (ex-info "An :assoc-in publish whose :key-vec is not a path under its :key."
-                                  {:type ::invalid-key-vec :key key :key-vec key-vec})))
+                (let [path (rest key-vec)
+                      applied? (volatile! false)
+                      result (<! (k/update-in (:store this) [key]
+                                              (fn [v]
+                                                (if (replayable-path? v path)
+                                                  (do (vreset! applied? true)
+                                                      (assoc-in v path stored-value))
+                                                  (do (vreset! applied? false)
+                                                      v)))))]
+                  (when-not @applied?
+                    (log/warn! {:id ::assoc-in-skipped
+                                :msg "An :assoc-in publish met a value it cannot apply to; skipped"
+                                :data {:key key :key-vec key-vec}}))
+                  (when (vector? result)
+                    (vreset! key-value (second result))))
 
                 ;; Default: assoc/bassoc
-                (throw-if-failed
-                 (<! (if binary?
-                       (k/bassoc (:store this) key stored-value)
-                       (k/assoc (:store this) key stored-value)))))
+                (<! (if binary?
+                      (k/bassoc (:store this) key stored-value)
+                      (k/assoc (:store this) key stored-value))))
 
               ;; Invoke callback if provided, with the key's value
               (when-let [on-key-update (get-in this [:opts :on-key-update])]
@@ -474,7 +490,7 @@
           ;; subscriber, which does not know :assoc-in, still stores the leaf as
           ;; the key's value.
           (:assoc-in :update-in)
-          (let [key-vec (:key-vec event)]
+          (let [key-vec (vec (:key-vec event))]
             (when (filter-fn key value)
               (if (next key-vec)
                 (pubsub/publish! peer topic
