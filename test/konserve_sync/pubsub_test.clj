@@ -176,6 +176,27 @@
 ;; Integration Tests
 ;; =============================================================================
 
+(deftest apply-publish-assoc-in-test
+  (testing "an :assoc-in publish is replayed at its :key-vec"
+    (let [store (<?? S (new-mem-store))
+          strategy (ks-pubsub/store-sync-strategy store {})]
+      (<?? S (k/assoc store :root {:a 1}))
+      (is (:ok (<!! (proto/-apply-publish strategy {:key :root :key-vec [:root :b]
+                                                    :value 2 :operation :assoc-in}))))
+      (is (= {:a 1 :b 2} (<?? S (k/get store :root))))))
+  (testing "a :key-vec outside the declared :key is refused, and nothing is written"
+    (let [store (<?? S (new-mem-store))
+          strategy (ks-pubsub/store-sync-strategy store {})]
+      (is (:error (<!! (proto/-apply-publish strategy {:key :allowed :key-vec [:other :x]
+                                                       :value 1 :operation :assoc-in}))))
+      (is (nil? (<?? S (k/get store :other))))))
+  (testing "a replay that fails in the store is reported, not acknowledged"
+    (let [store (<?? S (new-mem-store))
+          strategy (ks-pubsub/store-sync-strategy store {})]
+      (<?? S (k/assoc store :root 9))
+      (is (:error (<!! (proto/-apply-publish strategy {:key :root :key-vec [:root :c]
+                                                       :value 3 :operation :assoc-in})))))))
+
 (deftest basic-store-sync-integration-test
   (testing "Basic store sync via pubsub"
     (with-store-peers

@@ -147,7 +147,8 @@
    - local-store: Local konserve store to sync data into
    - opts: Options map
      - :on-key-update (fn [key value operation]) - Called after each update
-       operation is :handshake, :assoc, or :dissoc
+       operation is :handshake, :assoc, :assoc-in (a nested write, replayed; value
+       is the key's value read back after it) or :dissoc
      - :on-complete (fn []) - Called when initial sync completes
 
    Returns a channel that yields:
