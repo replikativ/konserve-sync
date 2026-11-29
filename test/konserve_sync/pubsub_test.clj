@@ -176,6 +176,47 @@
 ;; Integration Tests
 ;; =============================================================================
 
+(deftest apply-publish-assoc-in-test
+  (testing "an :assoc-in publish is replayed at its :key-vec"
+    (let [store (<?? S (new-mem-store))
+          strategy (ks-pubsub/store-sync-strategy store {})]
+      (<?? S (k/assoc store :root {:a 1}))
+      (is (:ok (<!! (proto/-apply-publish strategy {:key :root :key-vec [:root :b]
+                                                    :value 2 :operation :assoc-in}))))
+      (is (= {:a 1 :b 2} (<?? S (k/get store :root))))))
+  (testing "a :key-vec outside the declared :key is refused, and nothing is written"
+    (let [store (<?? S (new-mem-store))
+          strategy (ks-pubsub/store-sync-strategy store {})]
+      (is (:error (<!! (proto/-apply-publish strategy {:key :allowed :key-vec [:other :x]
+                                                       :value 1 :operation :assoc-in}))))
+      (is (nil? (<?? S (k/get store :other))))))
+  (testing "a replay that meets a value it cannot apply to (the handshake replays
+            captured publishes over a newer snapshot) is skipped, not an error: an
+            error would abort the handshake before the publish that supersedes it"
+    (let [store (<?? S (new-mem-store))
+          strategy (ks-pubsub/store-sync-strategy store {})]
+      (<?? S (k/assoc store :root 9))
+      (is (:ok (<!! (proto/-apply-publish strategy {:key :root :key-vec [:root :c]
+                                                    :value 3 :operation :assoc-in}))))
+      (is (= 9 (<?? S (k/get store :root))))
+      (<?? S (k/assoc store :v [1 2]))
+      (is (:ok (<!! (proto/-apply-publish strategy {:key :v :key-vec [:v 5]
+                                                    :value 3 :operation :assoc-in}))))
+      (is (= [1 2] (<?? S (k/get store :v))) "an index past the end is skipped too")))
+  (testing "a replay is an assoc-in on this store too, so its own write hook
+            republishes the operation; a skipped one writes nothing"
+    (let [store (<?? S (new-mem-store))
+          events (atom [])
+          strategy (ks-pubsub/store-sync-strategy store {})]
+      (<?? S (k/assoc store :root {:a 1}))
+      (<?? S (k/assoc store :scalar 9))
+      (k/add-write-hook! store ::capture #(swap! events conj (select-keys % [:api-op :key-vec :value])))
+      (is (:ok (<!! (proto/-apply-publish strategy {:key :root :key-vec [:root :b]
+                                                    :value 2 :operation :assoc-in}))))
+      (is (:ok (<!! (proto/-apply-publish strategy {:key :scalar :key-vec [:scalar :c]
+                                                    :value 3 :operation :assoc-in}))))
+      (is (= [{:api-op :assoc-in :key-vec [:root :b] :value 2}] @events)))))
+
 (deftest basic-store-sync-integration-test
   (testing "Basic store sync via pubsub"
     (with-store-peers
@@ -251,6 +292,35 @@
 
         ;; Verify callbacks were invoked
         (is (pos? (count @updates)))))))
+
+(deftest nested-assoc-in-replicates-the-whole-value-test
+  (testing "a nested assoc-in on the server is replayed on the client where it
+            wrote: konserve's write hook reports the leaf at :key-vec, and
+            publishing it as :assoc made the client store :root -> 3"
+    (with-store-peers
+      (<?? S (k/assoc *server-store* :root {:a 1 :b 2}))
+      (kp/register-store! *server-peer* :nested-store *server-store* {})
+      (let [updates (atom [])]
+        (<?? S (kp/subscribe-store! *client-peer* :nested-store *client-store*
+                                    {:on-key-update (fn [k v op] (swap! updates conj [k v op]))}))
+        (<?? S (timeout 800))
+        (is (= {:a 1 :b 2} (<?? S (k/get *client-store* :root))))
+        (reset! updates [])
+        (<?? S (k/assoc-in *server-store* [:root :c] 3))
+        (<?? S (timeout 500))
+        (is (= {:a 1 :b 2 :c 3} (<?? S (k/get *client-store* :root))))
+        (is (= [[:root {:a 1 :b 2 :c 3} :assoc-in]] @updates)
+            "the callback gets the key's value")
+        (reset! updates [])
+        (<?? S (k/update-in *server-store* [:root :a] inc))
+        (<?? S (timeout 500))
+        (is (= {:a 2 :b 2 :c 3} (<?? S (k/get *client-store* :root))))
+        (is (= [[:root {:a 2 :b 2 :c 3} :assoc-in]] @updates)
+            "a nested update-in travels as an :assoc-in of its leaf")
+        (<?? S (k/assoc-in *server-store* [:top] {:x 1}))
+        (<?? S (timeout 500))
+        (is (= {:x 1} (<?? S (k/get *client-store* :top)))
+            "a top-level assoc-in is the key's value, sent as :assoc")))))
 
 (deftest differential-sync-test
   (testing "Differential sync only sends stale/new keys"

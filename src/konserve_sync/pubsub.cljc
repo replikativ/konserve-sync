@@ -96,6 +96,19 @@
                             {:value-type (type value)})))
        out)))
 
+(defn- replayable-path?
+  "Whether `assoc-in` of `path` into `v` can apply: every step is nil, a map,
+   or a vector indexed within its bounds (one past the end appends)."
+  [v path]
+  (loop [v v
+         [p & more] path]
+    (cond
+      (nil? v) true
+      (map? v) (or (empty? more) (recur (get v p) more))
+      (vector? v) (and (int? p) (<= 0 p (count v))
+                       (or (empty? more) (recur (get v p) more)))
+      :else false)))
+
 (defn- read-binary
   "Materialize one Konserve binary object while its bget callback is valid.
   Geschichte keeps these objects bounded (4 MiB by default); transport-level
@@ -324,11 +337,17 @@
           (close! ch)))
       ch))
 
-  (-apply-publish [this {:keys [key value operation meta binary?] :as payload}]
+  (-apply-publish [this {:keys [key key-vec value operation meta binary?] :as payload}]
     ;; Apply publish to local store (both client and server can receive)
     (let [ch (chan 1)]
       (go
         (try
+          ;; an :assoc-in's path must lie under the declared key, which is what
+          ;; an authorization predicate sees
+          (when (and (= operation :assoc-in)
+                     (not (and (vector? key-vec) (next key-vec) (= key (first key-vec)))))
+            (throw (ex-info "An :assoc-in publish whose :key-vec is not a path under its :key."
+                            {:type ::invalid-key-vec :key key :key-vec key-vec})))
           (if (and (:immutable? meta)
                    (not= operation :dissoc)
                    (<! (k/exists? (:store this) key)))
@@ -338,22 +357,50 @@
             ;; means "identical"). Mutable cells (roots) never reach here — they ride
             ;; the convergent δ path, not the node push.
             (log/trace! {:id ::apply-publish-skip-immutable :data {:key key}})
-            (let [stored-value (if binary? (decode-binary value) value)]
+            (let [stored-value (if binary? (decode-binary value) value)
+                  key-value (volatile! nil)]
               (case operation
                 :dissoc
                 (<! (k/dissoc (:store this) key))
+
+                ;; A nested write, replayed where the sender's store wrote it,
+                ;; with `assoc-in`, so this store's own write hook republishes the
+                ;; same operation. The value is the leaf at `key-vec`, not the
+                ;; key's value. The handshake replays captured publishes over its
+                ;; snapshot, so one can meet a value a later publish replaced (a
+                ;; scalar where it expects a map); it is skipped without writing,
+                ;; and that later publish follows. Failing would abort the
+                ;; handshake, and in ClojureScript a store's own go block would
+                ;; throw out of reach of this one. A storage failure is an error.
+                :assoc-in
+                (let [path (rest key-vec)
+                      current (<! (k/get (:store this) key))]
+                  (if (replayable-path? current path)
+                    (let [result (<! (k/assoc-in (:store this) key-vec stored-value))]
+                      (when (instance? #?(:clj Throwable :cljs js/Error) result)
+                        (throw result))
+                      (vreset! key-value (if (and (vector? result) (= 2 (count result)))
+                                           (second result)
+                                           (assoc-in current path stored-value))))
+                    (log/warn! {:id ::assoc-in-skipped
+                                :msg "An :assoc-in publish met a value it cannot apply to; skipped"
+                                :data {:key key :key-vec key-vec}})))
 
                 ;; Default: assoc/bassoc
                 (<! (if binary?
                       (k/bassoc (:store this) key stored-value)
                       (k/assoc (:store this) key stored-value))))
 
-              ;; Invoke callback if provided
+              ;; Invoke callback if provided, with the key's value; a skipped
+              ;; :assoc-in changed nothing
               (when-let [on-key-update (get-in this [:opts :on-key-update])]
-                (on-key-update key stored-value (or operation :assoc)))))
+                (when-not (and (= operation :assoc-in) (nil? @key-value))
+                  (on-key-update key
+                                 (if (= operation :assoc-in) @key-value stored-value)
+                                 (or operation :assoc))))))
 
           (put! ch {:ok true})
-          (catch #?(:clj Exception :cljs js/Error) e
+          (catch #?(:clj Throwable :cljs :default) e
             (log/error! {:id ::apply-publish-error
                          :msg "Error applying publish"
                          :data {:key key :error e}})
@@ -374,7 +421,9 @@
      - :walk-fn (fn [store opts] -> channel) - Limit the local timestamp
        inventory to reachable keys. Without it, every local key is enumerated.
      - :on-key-update (fn [key value operation]) - Called after each update
-       operation is :handshake, :assoc, or :dissoc"
+       operation is :handshake, :assoc, :assoc-in (a nested write, replayed;
+       value is the key's value read back after it, which a concurrent local
+       write can show instead) or :dissoc"
   [store opts]
   (->StoreSyncStrategy store opts :client))
 
@@ -386,7 +435,9 @@
    - opts: Options map
      - :filter-fn (fn [key value] -> bool) - Filter which keys to sync
      - :walk-fn (fn [store opts] -> channel) - Custom key discovery
-     - :always-send-mutable? (bool, default false) - Re-send every walked key NOT
+     - :always-send-mutable? (bool, default false; set it when the store gets
+       nested writes, which are sent as :assoc-in of the leaf and replayed on the
+       subscriber's copy, so that copy must be current) - Re-send every walked key NOT
        marked :immutable? in its stored metadata, regardless of timestamps. The
        timestamp filter asks whether you hold the current VERSION, but :last-write only
        says WHEN each side wrote its own copy, on its own wall clock. That settles
@@ -429,8 +480,28 @@
                             :topic topic
                             :subscriber-count (count subscribers)}})
         (case api-op
+          ;; A nested write is sent as an :assoc-in of the leaf at :key-vec and
+          ;; replayed there; the handshake supplies the base it applies to (see
+          ;; :always-send-mutable?). konserve's hook reports the leaf for
+          ;; assoc-in and the key's whole committed value for update-in, from
+          ;; which the leaf is taken. Published as :assoc, a nested assoc-in's
+          ;; leaf replaced the key's value on every subscriber. An older
+          ;; subscriber, which does not know :assoc-in, still stores the leaf as
+          ;; the key's value.
+          (:assoc-in :update-in)
+          (let [key-vec (vec (:key-vec event))]
+            (when (filter-fn key value)
+              (if (next key-vec)
+                (pubsub/publish! peer topic
+                                 {:key key :key-vec key-vec :operation :assoc-in
+                                  :value (if (= api-op :update-in)
+                                           (get-in value (rest key-vec))
+                                           value)})
+                (pubsub/publish! peer topic (cond-> {:key key :value value :operation :assoc}
+                                              (:meta event) (assoc :meta (:meta event)))))))
+
           ;; Single key write operations
-          (:assoc :assoc-in :update :update-in)
+          (:assoc :update)
           (when (filter-fn key value)
             (log/debug! {:id ::write-hook-publish
                          :msg "Publishing single key"
@@ -526,7 +597,9 @@
    - opts: Options map
      - :filter-fn (fn [key value] -> bool) - Filter which keys to sync
      - :walk-fn (fn [store opts] -> channel) - Custom key discovery
-     - :always-send-mutable? (bool, default false) - Re-send every walked key NOT
+     - :always-send-mutable? (bool, default false; set it when the store gets
+       nested writes, which are sent as :assoc-in of the leaf and replayed on the
+       subscriber's copy, so that copy must be current) - Re-send every walked key NOT
        marked :immutable? in its stored metadata, regardless of timestamps. The
        timestamp filter asks whether you hold the current VERSION, but :last-write only
        says WHEN each side wrote its own copy, on its own wall clock. That settles
