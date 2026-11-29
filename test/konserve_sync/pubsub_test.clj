@@ -253,22 +253,30 @@
         (is (pos? (count @updates)))))))
 
 (deftest nested-assoc-in-replicates-the-whole-value-test
-  (testing "a nested assoc-in on the server reaches the client as the key's
-            whole value: the write hook's :value is published as the value of
-            :key, and it used to carry only the written leaf, so the client
-            stored :root -> 3"
+  (testing "a nested assoc-in on the server is replayed on the client where it
+            wrote: konserve's write hook reports the leaf at :key-vec, and
+            publishing it as :assoc made the client store :root -> 3"
     (with-store-peers
       (<?? S (k/assoc *server-store* :root {:a 1 :b 2}))
       (kp/register-store! *server-peer* :nested-store *server-store* {})
-      (<?? S (kp/subscribe-store! *client-peer* :nested-store *client-store* {}))
-      (<?? S (timeout 800))
-      (is (= {:a 1 :b 2} (<?? S (k/get *client-store* :root))))
-      (<?? S (k/assoc-in *server-store* [:root :c] 3))
-      (<?? S (timeout 500))
-      (is (= {:a 1 :b 2 :c 3} (<?? S (k/get *client-store* :root))))
-      (<?? S (k/update-in *server-store* [:root :a] inc))
-      (<?? S (timeout 500))
-      (is (= {:a 2 :b 2 :c 3} (<?? S (k/get *client-store* :root)))))))
+      (let [updates (atom [])]
+        (<?? S (kp/subscribe-store! *client-peer* :nested-store *client-store*
+                                    {:on-key-update (fn [k v op] (swap! updates conj [k v op]))}))
+        (<?? S (timeout 800))
+        (is (= {:a 1 :b 2} (<?? S (k/get *client-store* :root))))
+        (reset! updates [])
+        (<?? S (k/assoc-in *server-store* [:root :c] 3))
+        (<?? S (timeout 500))
+        (is (= {:a 1 :b 2 :c 3} (<?? S (k/get *client-store* :root))))
+        (is (= [[:root {:a 1 :b 2 :c 3} :assoc-in]] @updates)
+            "the callback gets the key's value")
+        (<?? S (k/update-in *server-store* [:root :a] inc))
+        (<?? S (timeout 500))
+        (is (= {:a 2 :b 2 :c 3} (<?? S (k/get *client-store* :root))))
+        (<?? S (k/assoc-in *server-store* [:top] {:x 1}))
+        (<?? S (timeout 500))
+        (is (= {:x 1} (<?? S (k/get *client-store* :top)))
+            "a top-level assoc-in is the key's value, sent as :assoc")))))
 
 (deftest differential-sync-test
   (testing "Differential sync only sends stale/new keys"

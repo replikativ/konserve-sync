@@ -324,7 +324,7 @@
           (close! ch)))
       ch))
 
-  (-apply-publish [this {:keys [key value operation meta binary?] :as payload}]
+  (-apply-publish [this {:keys [key key-vec value operation meta binary?] :as payload}]
     ;; Apply publish to local store (both client and server can receive)
     (let [ch (chan 1)]
       (go
@@ -343,14 +343,23 @@
                 :dissoc
                 (<! (k/dissoc (:store this) key))
 
+                ;; A nested write, replayed where the sender's store wrote it:
+                ;; the value is the leaf at `key-vec`, not the key's value
+                :assoc-in
+                (<! (k/assoc-in (:store this) key-vec stored-value))
+
                 ;; Default: assoc/bassoc
                 (<! (if binary?
                       (k/bassoc (:store this) key stored-value)
                       (k/assoc (:store this) key stored-value))))
 
-              ;; Invoke callback if provided
+              ;; Invoke callback if provided, with the key's value
               (when-let [on-key-update (get-in this [:opts :on-key-update])]
-                (on-key-update key stored-value (or operation :assoc)))))
+                (on-key-update key
+                               (if (= operation :assoc-in)
+                                 (<! (k/get (:store this) key))
+                                 stored-value)
+                               (or operation :assoc)))))
 
           (put! ch {:ok true})
           (catch #?(:clj Exception :cljs js/Error) e
@@ -374,7 +383,8 @@
      - :walk-fn (fn [store opts] -> channel) - Limit the local timestamp
        inventory to reachable keys. Without it, every local key is enumerated.
      - :on-key-update (fn [key value operation]) - Called after each update
-       operation is :handshake, :assoc, or :dissoc"
+       operation is :handshake, :assoc, :assoc-in (a nested write, replayed;
+       value is the key's value after it) or :dissoc"
   [store opts]
   (->StoreSyncStrategy store opts :client))
 
@@ -429,8 +439,22 @@
                             :topic topic
                             :subscriber-count (count subscribers)}})
         (case api-op
-          ;; Single key write operations
-          (:assoc :assoc-in :update :update-in)
+          ;; A nested assoc-in: konserve's hook reports the leaf written at
+          ;; :key-vec, not the key's value, so it is sent as that operation and
+          ;; replayed there. Published as :assoc it replaced the key's value with
+          ;; the leaf on every subscriber. An older subscriber, which does not
+          ;; know :assoc-in, still stores the leaf as the key's value.
+          :assoc-in
+          (if (next (:key-vec event))
+            (when (filter-fn key value)
+              (pubsub/publish! peer topic {:key key :key-vec (:key-vec event)
+                                           :value value :operation :assoc-in}))
+            (when (filter-fn key value)
+              (pubsub/publish! peer topic (cond-> {:key key :value value :operation :assoc}
+                                            (:meta event) (assoc :meta (:meta event))))))
+
+          ;; Single key write operations; an update reports the key's value
+          (:assoc :update :update-in)
           (when (filter-fn key value)
             (log/debug! {:id ::write-hook-publish
                          :msg "Publishing single key"
