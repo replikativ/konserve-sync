@@ -252,6 +252,24 @@
         ;; Verify callbacks were invoked
         (is (pos? (count @updates)))))))
 
+(deftest nested-assoc-in-replicates-the-whole-value-test
+  (testing "a nested assoc-in on the server reaches the client as the key's
+            whole value: the write hook's :value is published as the value of
+            :key, and it used to carry only the written leaf, so the client
+            stored :root -> 3"
+    (with-store-peers
+      (<?? S (k/assoc *server-store* :root {:a 1 :b 2}))
+      (kp/register-store! *server-peer* :nested-store *server-store* {})
+      (<?? S (kp/subscribe-store! *client-peer* :nested-store *client-store* {}))
+      (<?? S (timeout 800))
+      (is (= {:a 1 :b 2} (<?? S (k/get *client-store* :root))))
+      (<?? S (k/assoc-in *server-store* [:root :c] 3))
+      (<?? S (timeout 500))
+      (is (= {:a 1 :b 2 :c 3} (<?? S (k/get *client-store* :root))))
+      (<?? S (k/update-in *server-store* [:root :a] inc))
+      (<?? S (timeout 500))
+      (is (= {:a 2 :b 2 :c 3} (<?? S (k/get *client-store* :root)))))))
+
 (deftest differential-sync-test
   (testing "Differential sync only sends stale/new keys"
     (with-store-peers
