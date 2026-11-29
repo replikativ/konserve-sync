@@ -202,7 +202,20 @@
       (<?? S (k/assoc store :v [1 2]))
       (is (:ok (<!! (proto/-apply-publish strategy {:key :v :key-vec [:v 5]
                                                     :value 3 :operation :assoc-in}))))
-      (is (= [1 2] (<?? S (k/get store :v))) "an index past the end is skipped too"))))
+      (is (= [1 2] (<?? S (k/get store :v))) "an index past the end is skipped too")))
+  (testing "a replay is an assoc-in on this store too, so its own write hook
+            republishes the operation; a skipped one writes nothing"
+    (let [store (<?? S (new-mem-store))
+          events (atom [])
+          strategy (ks-pubsub/store-sync-strategy store {})]
+      (<?? S (k/assoc store :root {:a 1}))
+      (<?? S (k/assoc store :scalar 9))
+      (k/add-write-hook! store ::capture #(swap! events conj (select-keys % [:api-op :key-vec :value])))
+      (is (:ok (<!! (proto/-apply-publish strategy {:key :root :key-vec [:root :b]
+                                                    :value 2 :operation :assoc-in}))))
+      (is (:ok (<!! (proto/-apply-publish strategy {:key :scalar :key-vec [:scalar :c]
+                                                    :value 3 :operation :assoc-in}))))
+      (is (= [{:api-op :assoc-in :key-vec [:root :b] :value 2}] @events)))))
 
 (deftest basic-store-sync-integration-test
   (testing "Basic store sync via pubsub"

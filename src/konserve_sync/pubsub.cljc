@@ -363,42 +363,41 @@
                 :dissoc
                 (<! (k/dissoc (:store this) key))
 
-                ;; A nested write, replayed where the sender's store wrote it:
-                ;; the value is the leaf at `key-vec`, not the key's value. It
-                ;; runs as an atomic update of the key whose function applies the
-                ;; leaf only where the path can take it. The handshake replays
-                ;; captured publishes over its snapshot, so one can meet a value a
-                ;; later publish replaced (a scalar where it expects a map); it is
-                ;; skipped, and that later publish follows. Failing instead would
-                ;; abort the handshake, and in ClojureScript a store's own go block
-                ;; would throw out of reach of this one.
+                ;; A nested write, replayed where the sender's store wrote it,
+                ;; with `assoc-in`, so this store's own write hook republishes the
+                ;; same operation. The value is the leaf at `key-vec`, not the
+                ;; key's value. The handshake replays captured publishes over its
+                ;; snapshot, so one can meet a value a later publish replaced (a
+                ;; scalar where it expects a map); it is skipped without writing,
+                ;; and that later publish follows. Failing would abort the
+                ;; handshake, and in ClojureScript a store's own go block would
+                ;; throw out of reach of this one. A storage failure is an error.
                 :assoc-in
                 (let [path (rest key-vec)
-                      applied? (volatile! false)
-                      result (<! (k/update-in (:store this) [key]
-                                              (fn [v]
-                                                (if (replayable-path? v path)
-                                                  (do (vreset! applied? true)
-                                                      (assoc-in v path stored-value))
-                                                  (do (vreset! applied? false)
-                                                      v)))))]
-                  (when-not @applied?
+                      current (<! (k/get (:store this) key))]
+                  (if (replayable-path? current path)
+                    (let [result (<! (k/assoc-in (:store this) key-vec stored-value))]
+                      (when (instance? #?(:clj Throwable :cljs js/Error) result)
+                        (throw result))
+                      (vreset! key-value (if (and (vector? result) (= 2 (count result)))
+                                           (second result)
+                                           (assoc-in current path stored-value))))
                     (log/warn! {:id ::assoc-in-skipped
                                 :msg "An :assoc-in publish met a value it cannot apply to; skipped"
-                                :data {:key key :key-vec key-vec}}))
-                  (when (vector? result)
-                    (vreset! key-value (second result))))
+                                :data {:key key :key-vec key-vec}})))
 
                 ;; Default: assoc/bassoc
                 (<! (if binary?
                       (k/bassoc (:store this) key stored-value)
                       (k/assoc (:store this) key stored-value))))
 
-              ;; Invoke callback if provided, with the key's value
+              ;; Invoke callback if provided, with the key's value; a skipped
+              ;; :assoc-in changed nothing
               (when-let [on-key-update (get-in this [:opts :on-key-update])]
-                (on-key-update key
-                               (if (= operation :assoc-in) @key-value stored-value)
-                               (or operation :assoc)))))
+                (when-not (and (= operation :assoc-in) (nil? @key-value))
+                  (on-key-update key
+                                 (if (= operation :assoc-in) @key-value stored-value)
+                                 (or operation :assoc))))))
 
           (put! ch {:ok true})
           (catch #?(:clj Throwable :cljs :default) e
