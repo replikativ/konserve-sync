@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "devDependencies": {
-    "shadow-cljs": "^3.4.11"
+    "shadow-cljs": "^3.5.15"
+  },
+  "dependencies": {
+    "@replikativ/zstd": "^0.1.3"
   }
 }

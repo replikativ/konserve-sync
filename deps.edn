@@ -1,12 +1,12 @@
 {:paths ["src"]
 
  :deps
- {org.clojure/clojure {:mvn/version "1.11.1"}
-  org.replikativ/konserve {:mvn/version "0.9.365"}
-  org.replikativ/hasch {:mvn/version "0.3.96"}
-  org.replikativ/superv.async {:mvn/version "0.3.50"}
-  com.taoensso/trove {:mvn/version "1.1.0"}
-  org.replikativ/kabel {:mvn/version "0.3.139"}}
+ {org.clojure/clojure {:mvn/version "1.12.7"}
+  org.replikativ/konserve {:mvn/version "0.9.415"}
+  org.replikativ/hasch {:mvn/version "0.4.104"}
+  org.replikativ/superv.async {:mvn/version "0.3.56"}
+  com.taoensso/trove {:mvn/version "1.2.0"}
+  org.replikativ/kabel {:mvn/version "0.3.145"}}
 
  :aliases
  {:dev
@@ -19,9 +19,9 @@
   ;; ordinary suite rather than a side channel nobody runs.
   {:extra-paths ["test" "test-cbor"]
    :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}
-                org.replikativ/boring {:mvn/version "0.1.27"}
+                org.replikativ/boring {:mvn/version "0.1.42"}
                 ;; Optional dep for datahike walker tests (includes persistent-sorted-set)
-                org.replikativ/datahike {:mvn/version "0.8.1729"}}
+                org.replikativ/datahike {:mvn/version "0.8.1995"}}
    :main-opts ["-m" "kaocha.runner"]}
 
   :cljs-test
@@ -30,12 +30,12 @@
   ;; at RUNTIME with "goog.reflect.cache is not a function". A green build is not
   ;; evidence here; the node test has to be executed.
   {:extra-paths ["test" "test-cbor"]
-   :extra-deps {thheller/shadow-cljs {:mvn/version "3.4.11"}
+   :extra-deps {thheller/shadow-cljs {:mvn/version "3.5.15"}
                 org.clojure/clojurescript {:mvn/version "1.12.145"}
-                org.replikativ/boring {:mvn/version "0.1.27"}}}
+                org.replikativ/boring {:mvn/version "0.1.42"}}}
 
   :build
-  {:deps {io.github.clojure/tools.build {:mvn/version "0.10.5"}
+  {:deps {io.github.clojure/tools.build {:mvn/version "0.10.14"}
           slipset/deps-deploy {:mvn/version "0.2.2"}
           io.github.borkdude/gh-release-artifact {:git/sha "05f8d8659e6805d513c59447ff41dc8497878462"}
           babashka/babashka.curl {:mvn/version "0.1.2"}
