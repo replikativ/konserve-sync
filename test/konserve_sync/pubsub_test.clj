@@ -586,10 +586,18 @@
         (<?? S (kp/subscribe-store! *client-peer* :tiny *client-store*
                                     {:on-complete (fn [& _] (swap! handshakes inc))}))
         (<?? S (timeout 300))
-        (dotimes [i 1000]
-          (<?? S (k/assoc *server-store* i {:i i}))
-          ;; a mutable key rewritten throughout the burst
-          (<?? S (k/assoc *server-store* :head {:at i})))
+        ;; The numeric keys are written without waiting on each, so they
+        ;; arrive faster than the subscriber applies them and its queue of 2
+        ;; overflows. Awaited one by one, the subscriber sometimes kept up, no
+        ;; resync happened, and the handshake assertion below failed (about 1
+        ;; run in 15). The mutable key stays sequential so its final value is
+        ;; deterministic.
+        (let [pending (vec (for [i (range 1000)]
+                             (let [c (k/assoc *server-store* i {:i i})]
+                               ;; a mutable key rewritten throughout the burst
+                               (<?? S (k/assoc *server-store* :head {:at i}))
+                               c)))]
+          (doseq [c pending] (<?? S c)))
         (is (loop [n 300]
               (or (and (= 1001 (count (<?? S (k/keys *client-store*))))
                        (= {:at 999} (<?? S (k/get *client-store* :head))))
