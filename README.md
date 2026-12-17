@@ -241,38 +241,55 @@ Copyright 2025 Christian Weilbach. Apache License 2.0.
 
 ## Reading a snapshot on demand
 
-`konserve-sync.pull/store` implements read-only Konserve access without
-a subscription, key scan or initial transfer. Use push to announce new
-snapshot IDs or replicate small partitions eagerly. Resolve mutable heads
-outside an immutable page cache.
+Use push for small replicas and new snapshot IDs. For larger partitions
+`konserve-sync.pull/store` reads individual UUID objects through the same
+authenticated Kabel connection that carries RPCs and publications. Resolve
+mutable heads outside the page cache. The JVM publisher exposes a pinned
+store. Both JVM and ClojureScript readers use ordinary Konserve reads.
 
 ```clojure
-(require '[konserve-sync.http :as http]
+(require '[konserve-sync.kabel :as wire]
          '[konserve-sync.pull :as pull]
-         '[konserve.core :as k])
+         '[kabel.auth.websocket :as auth]
+         '[kabel.remote :as rpc])
 
-(def remote (pull/store (http/fetcher "https://example.org/snapshot/42")))
-;; JVM. In CLJS use the same-origin prefix "/snapshot/42" and await
-;; (k/get remote page-id nil {:sync? false}) in a go block.
-(k/get remote page-id nil {:sync? true})
+;; JVM. Supply the store, jwt-config and an application permission check.
+;; The innermost middleware verifies identity and strips untrusted principals.
+(def server-stack
+  (comp rpc/middleware
+        (wire/serve store authorize)
+        (auth/validate-middleware {:jwt jwt-config})))
+
+;; Client. Use one instance per dial target. Install this stack on the
+;; client peer and complete the authenticated connection before reading.
+(def reader (wire/client))
+(def client-stack
+  (comp rpc/middleware
+        (:middleware reader)
+        (auth/authenticate-middleware {:token current-token})))
+(def remote (pull/store (:fetch! reader)))
 ```
 
-The host mounts a GET route and calls
-`(http/response store authorize suffix)` on a blocking JVM worker. Pass the
-suffix after the mount point, for example `/edn/<uuid>`. Bind `authorize`
-to the authenticated principal and a pinned snapshot. It must return
-`:edn` or `:binary` for an allowed immutable key and nil otherwise. It is
-called before reading and again before returning success. An unauthorized
-key or mismatched kind gives 403. An authorized missing object gives 404.
-The client treats other failures as errors. No keys are discovered over HTTP.
-For a custom transport, implement the fetch function described in
-`konserve-sync.pull/store`.
+Use Kabel's optional auth dependencies and a binary codec such as Fressian
+on both peers. The host supplies `(authorize principal key)`, returning
+`:edn` or `:binary` for an allowed immutable object and nil otherwise.
+The server checks again before each frame. Mount only behind middleware
+that verifies and stamps `:kabel/principal`. Use WSS outside local tests.
+An authorized missing object returns nil or the supplied default. A denied
+or interrupted read reports an error. The remote store has no scan or
+write operations. Both ends must install matching Konserve serializers.
 
-Use trusted endpoints with compatible Fressian serializers on both sides.
-The adapter buffers whole objects. Limit page and chunk sizes at publication,
-enforce request limits in the host, and use TLS outside local tests.
-Only export partitions the reader may inspect in full, including historical
-pages. UUIDs do not confer access. A cache hit bypasses the server, so scope
-local stores by reader and grant lifetime, retire them on access changes,
-and check authorization before displaying results. Revoking access cannot
-recall bytes already delivered. Keep writes and revision checks on the owner.
+One connection admits eight active reads. A shared window of three
+64 KiB frames limits bulk traffic ahead of control messages. The sender
+releases credits on acknowledgements and on transfer exit. Reads have a
+15-second inactivity timeout. Close the optional `:cancel-ch` to abandon
+a read. On disconnect, reopen against a freshly authorized snapshot.
+The JVM streams binary input while holding the store's read callback.
+EDN serialization and the receiver still materialize a whole object.
+This adapter is for bounded objects up to 32 MiB. Bound data at publication
+and chunk larger files at the application layer.
+
+Use a dedicated partition that the principal may inspect in full, including
+historical indexes. The host must fence outstanding reads on withdrawal
+and isolate caches by reader and grant lifetime. Cache hits bypass the
+publisher. Revoking access cannot recall previously delivered bytes.
