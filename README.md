@@ -238,3 +238,41 @@ After initial sync, writes broadcast automatically:
 ## License
 
 Copyright 2025 Christian Weilbach. Apache License 2.0.
+
+## Reading a snapshot on demand
+
+`konserve-sync.pull/store` implements read-only Konserve access without
+a subscription, key scan or initial transfer. Use push to announce new
+snapshot IDs or replicate small partitions eagerly. Resolve mutable heads
+outside an immutable page cache.
+
+```clojure
+(require '[konserve-sync.http :as http]
+         '[konserve-sync.pull :as pull]
+         '[konserve.core :as k])
+
+(def remote (pull/store (http/fetcher "https://example.org/snapshot/42")))
+;; JVM. In CLJS use the same-origin prefix "/snapshot/42" and await
+;; (k/get remote page-id nil {:sync? false}) in a go block.
+(k/get remote page-id nil {:sync? true})
+```
+
+The host mounts a GET route and calls
+`(http/response store authorize suffix)` on a blocking JVM worker. Pass the
+suffix after the mount point, for example `/edn/<uuid>`. Bind `authorize`
+to the authenticated principal and a pinned snapshot. It must return
+`:edn` or `:binary` for an allowed immutable key and nil otherwise. It is
+called before reading and again before returning success. An unauthorized
+key or mismatched kind gives 403. An authorized missing object gives 404.
+The client treats other failures as errors. No keys are discovered over HTTP.
+For a custom transport, implement the fetch function described in
+`konserve-sync.pull/store`.
+
+Use trusted endpoints with compatible Fressian serializers on both sides.
+The adapter buffers whole objects. Limit page and chunk sizes at publication,
+enforce request limits in the host, and use TLS outside local tests.
+Only export partitions the reader may inspect in full, including historical
+pages. UUIDs do not confer access. A cache hit bypasses the server, so scope
+local stores by reader and grant lifetime, retire them on access changes,
+and check authorization before displaying results. Revoking access cannot
+recall bytes already delivered. Keep writes and revision checks on the owner.
