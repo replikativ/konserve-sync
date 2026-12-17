@@ -581,25 +581,25 @@
       ;; Small enough to overflow repeatedly while the burst runs; escalation
       ;; to retirement (kabel's :max-resyncs) is kept out of the way here.
       (kp/register-store! *server-peer* :tiny *server-store*
-                          {:max-queued-publishes 2 :max-resyncs 1000})
-      (let [handshakes (atom 0)]
+                          {:max-queued-publishes 2 :max-queued-bytes 2048 :max-resyncs 1000})
+      (let [handshakes (atom 0)
+            last-item {:i 999 :payload (apply str (repeat 4096 "x"))}]
         (<?? S (kp/subscribe-store! *client-peer* :tiny *client-store*
                                     {:on-complete (fn [& _] (swap! handshakes inc))}))
         (<?? S (timeout 300))
-        ;; The numeric keys are written without waiting on each, so they
-        ;; arrive faster than the subscriber applies them and its queue of 2
-        ;; overflows. Awaited one by one, the subscriber sometimes kept up, no
-        ;; resync happened, and the handshake assertion below failed (about 1
-        ;; run in 15). The mutable key stays sequential so its final value is
-        ;; deterministic.
+        ;; Keep the burst, but force a resync even if this subscriber keeps
+        ;; up. The last item alone exceeds the live queue byte limit and
+        ;; must arrive through a handshake. The mutable key stays ordered.
         (let [pending (vec (for [i (range 1000)]
-                             (let [c (k/assoc *server-store* i {:i i})]
+                             (let [c (k/assoc *server-store* i (if (= i 999) last-item {:i i}))]
                                ;; a mutable key rewritten throughout the burst
                                (<?? S (k/assoc *server-store* :head {:at i}))
                                c)))]
           (doseq [c pending] (<?? S c)))
         (is (loop [n 300]
-              (or (and (= 1001 (count (<?? S (k/keys *client-store*))))
+              (or (and (< 1 @handshakes)
+                       (= last-item (<?? S (k/get *client-store* 999)))
+                       (= 1001 (count (<?? S (k/keys *client-store*))))
                        (= {:at 999} (<?? S (k/get *client-store* :head))))
                   (when (pos? n) (<?? S (timeout 100)) (recur (dec n)))))
             "converged, including the final value of the mutable key")
