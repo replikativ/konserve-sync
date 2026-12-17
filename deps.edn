@@ -2,11 +2,11 @@
 
  :deps
  {org.clojure/clojure {:mvn/version "1.12.7"}
-  org.replikativ/konserve {:mvn/version "0.9.415"}
-  org.replikativ/hasch {:mvn/version "0.4.104"}
-  org.replikativ/superv.async {:mvn/version "0.3.56"}
+  org.replikativ/konserve {:mvn/version "0.9.424"}
+  org.replikativ/hasch {:mvn/version "0.4.105"}
+  org.replikativ/superv.async {:mvn/version "0.3.57"}
   com.taoensso/trove {:mvn/version "1.2.0"}
-  org.replikativ/kabel {:mvn/version "0.3.145"}}
+  org.replikativ/kabel {:mvn/version "0.3.149"}}
 
  :aliases
  {:dev

@@ -238,3 +238,58 @@ After initial sync, writes broadcast automatically:
 ## License
 
 Copyright 2025 Christian Weilbach. Apache License 2.0.
+
+## Reading a snapshot on demand
+
+Use push for small replicas and new snapshot IDs. For larger partitions
+`konserve-sync.pull/store` reads individual UUID objects through the same
+authenticated Kabel connection that carries RPCs and publications. Resolve
+mutable heads outside the page cache. The JVM publisher exposes a pinned
+store. Both JVM and ClojureScript readers use ordinary Konserve reads.
+
+```clojure
+(require '[konserve-sync.kabel :as wire]
+         '[konserve-sync.pull :as pull]
+         '[kabel.auth.websocket :as auth]
+         '[kabel.remote :as rpc])
+
+;; JVM. Supply the store, jwt-config and an application permission check.
+;; The innermost middleware verifies identity and strips untrusted principals.
+(def server-stack
+  (comp rpc/middleware
+        (wire/serve store authorize)
+        (auth/validate-middleware {:jwt jwt-config})))
+
+;; Client. Use one instance per dial target. Install this stack on the
+;; client peer and complete the authenticated connection before reading.
+(def reader (wire/client))
+(def client-stack
+  (comp rpc/middleware
+        (:middleware reader)
+        (auth/authenticate-middleware {:token current-token})))
+(def remote (pull/store (:fetch! reader)))
+```
+
+Use Kabel's optional auth dependencies and a binary codec such as Fressian
+on both peers. The host supplies `(authorize principal key)`, returning
+`:edn` or `:binary` for an allowed immutable object and nil otherwise.
+The server checks again before each frame. Mount only behind middleware
+that verifies and stamps `:kabel/principal`. Use WSS outside local tests.
+An authorized missing object returns nil or the supplied default. A denied
+or interrupted read reports an error. The remote store has no scan or
+write operations. Both ends must install matching Konserve serializers.
+
+One connection admits eight active reads. A shared window of three
+64 KiB frames limits bulk traffic ahead of control messages. The sender
+releases credits on acknowledgements and on transfer exit. Reads have a
+15-second inactivity timeout. Close the optional `:cancel-ch` to abandon
+a read. On disconnect, reopen against a freshly authorized snapshot.
+The JVM streams binary input while holding the store's read callback.
+EDN serialization and the receiver still materialize a whole object.
+This adapter is for bounded objects up to 32 MiB. Bound data at publication
+and chunk larger files at the application layer.
+
+Use a dedicated partition that the principal may inspect in full, including
+historical indexes. The host must fence outstanding reads on withdrawal
+and isolate caches by reader and grant lifetime. Cache hits bypass the
+publisher. Revoking access cannot recall previously delivered bytes.
